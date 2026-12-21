@@ -3,52 +3,57 @@
 <head>
 <meta charset="utf-8">
 <title>Sonar Radar</title>
-<meta name="claude:search" content="A sonar-style motion radar that runs in the browser. It plays a near-inaudible tone through the speaker and listens with the microphone, detecting movement in a room through Doppler shifts. Shows a green sweeping radar screen with blips, and whether motion is approaching or leaving.">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <style>
 :root{color-scheme:dark;--bg:#04110c;--ink:#b8f5d0;--dim:#4f8f6c;--line:#12402c;--hot:#ffb347;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:"Trebuchet MS",system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:14px;padding:16px;min-height:100vh}
-h1{margin:4px 0 0;font-size:1.3rem;font-weight:600;letter-spacing:.02em}
-canvas{width:min(92vw,520px);aspect-ratio:1;border-radius:50%;background:#020a07;border:1px solid var(--line)}
-.panel{width:min(92vw,520px);display:grid;gap:12px}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:"Trebuchet MS",system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:12px;padding:14px;min-height:100vh}
+h1{margin:2px 0 0;font-size:1.25rem;font-weight:600}
+canvas{width:min(96vw,1000px);aspect-ratio:3/2;border-radius:14px;background:#020a07;border:1px solid var(--line)}
+.panel{width:min(96vw,1000px);display:grid;gap:10px;grid-template-columns:1fr 1fr}
+.wide{grid-column:1/-1}
 .status{display:flex;justify-content:space-between;font-size:1rem;color:var(--dim)}
 .status b{color:var(--ink);font-weight:600}
 label{display:grid;gap:4px;font-size:.9rem;color:var(--dim)}
-input[type=range]{width:100%;accent-color:#3ddc84}
+input[type=range],select{width:100%;accent-color:#3ddc84}
+select{font:inherit;padding:8px;border-radius:8px;background:#0b2a1c;color:var(--ink);border:1px solid #1f5a3f}
 button{font:inherit;font-size:1.1rem;padding:14px;border-radius:10px;border:1px solid #3ddc84;background:#0b2a1c;color:var(--ink);cursor:pointer}
-button:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+button:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
 p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
+@media(max-width:640px){.panel{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
-<h1>Sonar radar</h1>
-<canvas id="c" width="800" height="800"></canvas>
+<h1>Sonar radar: study room</h1>
+<canvas id="c" width="1200" height="800"></canvas>
 <div class="panel">
-  <div class="status"><span>Motion: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
-  <button id="go">Start radar</button>
-  <label>Frequency (starts at your iPad’s maximum)<input id="f" type="range" min="17000" max="23500" step="50" value="23500"></label>
+  <div class="status wide"><span>Status: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
+  <button id="go" class="wide">Start radar</button>
+  <label>Frequency<input id="f" type="range" min="17000" max="23500" step="50" value="23500"></label>
   <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.35"></label>
-  <label>Sensitivity<input id="s" type="range" min="2" max="20" step="0.5" value="6"></label>
-  <p class="note">Sit still for a few seconds after starting so it can learn the quiet room. Then move: a bright blip means motion, amber means someone is coming toward the iPad, and green means moving away. Blips show how strong the motion is, with stronger ones nearer the centre. A single speaker can’t tell direction. Use the iPad speaker, not headphones.</p>
-  <p class="note" id="err"></p>
+  <label>Sensitivity (lower = more sensitive)<input id="s" type="range" min="2" max="20" step="0.5" value="6"></label>
+  <label>Which aisle do you face?<select id="aisle"><option value="b">Below me</option><option value="a">Above me</option><option value="ab">Both</option></select></label>
+  <p class="note wide">Sit still for a few seconds after starting so it learns the quiet room. Dots appear in the aisle when someone moves nearby: amber is coming toward you, green is walking away. Closer dots mean stronger motion. One speaker can’t tell left from right, so each dot shows on both sides of you. Voices, typing and other room noise are filtered out, and sudden broadband noise is ignored. Use the iPad speaker, not headphones.</p>
+  <p class="note wide" id="err"></p>
 </div>
 <script>
 (function(){
-var cv=document.getElementById('c'),g=cv.getContext('2d'),W=800,C=W/2,R=370;
-var go=document.getElementById('go'),F=document.getElementById('f'),V=document.getElementById('v'),S=document.getElementById('s');
+var cv=document.getElementById('c'),g=cv.getContext('2d'),W=1200,H=800;
+var go=document.getElementById('go'),F=document.getElementById('f'),V=document.getElementById('v'),S=document.getElementById('s'),A=document.getElementById('aisle');
 var mEl=document.getElementById('m'),hzEl=document.getElementById('hz'),errEl=document.getElementById('err');
-var ctx,osc,gain,an,buf,running=false,base=null,blips=[],ang=0,lastSpawn=0,motion=0,dir=0;
+var ctx,osc,gain,hp,an,buf,running=false,base=null,refBase=null,over=0,dir=0,lastDiff=0;
+var YOU={x:558,y:452},AISLE={a:273,b:536};
+var trk={d:300,t:300,alive:0,col:'184,245,208'};
 
 function setFreq(){
   var max=ctx?Math.floor(ctx.sampleRate/2*0.96):23500;
-  F.max=max;
-  if(+F.value>max)F.value=max;
+  F.max=max;if(+F.value>max)F.value=max;
   if(osc)osc.frequency.value=+F.value;
+  if(hp)hp.frequency.value=Math.max(12000,+F.value-4500);
   hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz';
 }
-F.oninput=function(){setFreq();base=null};
+F.oninput=function(){setFreq();base=null;refBase=null};
 V.oninput=function(){if(gain)gain.gain.value=+V.value};
 
 go.onclick=async function(){
@@ -60,23 +65,24 @@ go.onclick=async function(){
     await ctx.resume();
     var stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     var src=ctx.createMediaStreamSource(stream);
+    hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
     an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0.4;
-    src.connect(an);
+    src.connect(hp);hp.connect(an);
     buf=new Float32Array(an.frequencyBinCount);
     osc=ctx.createOscillator();osc.type='sine';
     gain=ctx.createGain();gain.gain.value=0;
     osc.connect(gain).connect(ctx.destination);
     F.value=F.max=Math.floor(ctx.sampleRate/2*0.96);
-    osc.frequency.value=+F.value;osc.start();
+    osc.start();
     gain.gain.setTargetAtTime(+V.value,ctx.currentTime,0.6);
-    window._stream=stream;running=true;base=null;
+    window._stream=stream;running=true;base=null;refBase=null;over=0;
     go.textContent='Stop radar';setFreq();
   }catch(e){
     errEl.textContent='Could not start: '+(e&&e.message?e.message:e)+'. Allow microphone access, or open this page directly in Safari if it is embedded.';
   }
 };
 function stop(){
-  running=false;go.textContent='Start radar';mEl.textContent='idle';
+  running=false;go.textContent='Start radar';mEl.textContent='idle';trk.alive=0;
   try{osc.stop();window._stream.getTracks().forEach(function(t){t.stop()});ctx.close()}catch(e){}
 }
 
@@ -91,18 +97,57 @@ function analyse(){
   }
   var cp=Math.pow(10,carrier/10)+1e-20;
   var total=10*Math.log10((up+down)/cp+1e-20);
-  if(base===null)base=total;
-  var diff=total-base;
-  var thr=+S.value;
-  if(diff<thr)base+=(total-base)*0.02;
-  motion=diff;
+  // noise guard: energy in a band well away from the tone
+  var r0=Math.ceil(3000/bh),r1=Math.ceil(4000/bh),rp=0;
+  for(i=r0;i<=r1;i++)rp+=Math.pow(10,buf[cb-i]/10);
+  var refRel=10*Math.log10(rp/(r1-r0+1)/cp+1e-20);
+  if(base===null){base=total;refBase=refRel}
+  var noisy=(refRel-refBase)>8;
+  if(!noisy)refBase+=(refRel-refBase)*0.02;
+  var diff=total-base,thr=+S.value;
+  if(diff<thr&&!noisy)base+=(total-base)*0.02;
   dir=10*Math.log10((up+1e-20)/(down+1e-20));
-  return {diff:diff,thr:thr,carrier:carrier};
+  if(diff>thr&&!noisy)over++;else over=0;
+  return {diff:diff,thr:thr,carrier:carrier,noisy:noisy,detect:over>=4};
 }
 
-function spawn(r){
-  var m=Math.max(0,Math.min(1,(r.diff-r.thr)/22));
-  blips.push({a:ang,r:Math.max(0.12,0.92-m*0.8),life:1,col:dir>2?'255,179,71':'61,220,132'});
+function ln(x1,y1,x2,y2){g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke()}
+function plan(){
+  g.lineCap='round';g.lineJoin='round';
+  // aisles
+  g.strokeStyle='#123d2a';g.lineWidth=2;g.setLineDash([10,12]);
+  ln(170,AISLE.a,1000,AISLE.a);ln(170,AISLE.b,1000,AISLE.b);g.setLineDash([]);
+  // room walls with door gaps
+  g.strokeStyle='#3a8a62';g.lineWidth=6;
+  ln(20,40,1180,40);ln(20,780,1180,780);
+  ln(20,40,20,150);ln(20,310,20,780);
+  ln(1180,40,1180,130);ln(1180,270,1180,780);
+  g.lineWidth=2;g.strokeStyle='#2c6b4c';
+  g.beginPath();g.arc(20,150,120,0,Math.PI/2);g.stroke();
+  g.beginPath();g.arc(1180,130,110,Math.PI/2,Math.PI);g.stroke();
+  g.fillStyle='#4f8f6c';g.font='22px "Trebuchet MS",sans-serif';
+  g.fillText('door',34,298);g.fillText('door',1100,262);
+  // shelves
+  g.strokeStyle='#2c6b4c';g.lineWidth=3;g.fillStyle='#0a2118';
+  [[366,476],[476,600],[600,700]].forEach(function(r){g.fillRect(40,r[0]+4,90,r[1]-r[0]-8);g.strokeRect(40,r[0]+4,90,r[1]-r[0]-8)});
+  [[342,452],[452,541],[541,681]].forEach(function(r){g.fillRect(1060,r[0]+4,100,r[1]-r[0]-8);g.strokeRect(1060,r[0]+4,100,r[1]-r[0]-8)});
+  // your carrel
+  g.fillStyle='rgba(61,220,132,0.10)';g.fillRect(493,416,131,68);
+  // desks and dividers
+  function row(x0,x1,y,divs,up,dn){
+    g.fillStyle='#0e2c20';g.fillRect(x0,y-7,x1-x0,14);
+    g.strokeStyle='#3a8a62';g.lineWidth=3;g.strokeRect(x0,y-7,x1-x0,14);
+    g.lineWidth=5;
+    divs.forEach(function(x){ln(x,y-up,x,y+dn)});
+  }
+  var top=[],i;for(i=0;i<7;i++)top.push(190+i*125);
+  row(170,960,135,top,0,78);
+  row(238,997,416,[374,493,624,727,822,923],68,68);
+  var bot=[];for(i=0;i<5;i++)bot.push(340+i*125);
+  row(300,880,671,bot,83,67);
+  // you
+  g.fillStyle='#3ddc84';g.beginPath();g.arc(YOU.x,YOU.y,9,0,7);g.fill();
+  g.fillStyle='#b8f5d0';g.font='22px "Trebuchet MS",sans-serif';g.fillText('you',YOU.x+14,YOU.y+22);
 }
 
 function draw(t){
@@ -110,32 +155,44 @@ function draw(t){
   var r=null;
   if(running&&an){
     r=analyse();
-    if(r.carrier<-95){mEl.textContent='no signal: raise volume'}
-    else if(r.diff>r.thr){
+    if(r.carrier<-95)mEl.textContent='no signal: raise volume';
+    else if(r.noisy)mEl.textContent='ignoring noise';
+    else if(r.detect){
       mEl.textContent=(dir>2?'approaching':dir<-2?'leaving':'moving');
-      if(t-lastSpawn>120){spawn(r);lastSpawn=t}
-    }else mEl.textContent='still';
+      var m=Math.max(0,Math.min(1,(r.diff-r.thr)/20));
+      trk.t=90+(1-m)*680;trk.alive=1;
+      trk.col=dir>2?'255,179,71':dir<-2?'61,220,132':'184,245,208';
+    }else{mEl.textContent='still';trk.alive-=0.016}
   }
-  g.clearRect(0,0,W,W);
-  g.strokeStyle='#12402c';g.lineWidth=2;
-  for(var k=1;k<=4;k++){g.beginPath();g.arc(C,C,R*k/4,0,7);g.stroke()}
-  g.beginPath();g.moveTo(C-R,C);g.lineTo(C+R,C);g.moveTo(C,C-R);g.lineTo(C,C+R);g.stroke();
-  ang=(t/2600)%(Math.PI*2);
-  for(var s=0;s<60;s++){
-    g.strokeStyle='rgba(61,220,132,'+(0.28*(1-s/60))+')';g.lineWidth=7;
-    var a=ang-s*0.012;
-    g.beginPath();g.moveTo(C,C);g.lineTo(C+Math.cos(a)*R,C+Math.sin(a)*R);g.stroke();
+  g.clearRect(0,0,W,H);
+  // sonar pings from you
+  g.save();g.beginPath();g.rect(20,40,1160,740);g.clip();
+  for(var k=0;k<3;k++){
+    var ph=((t/2400)+k/3)%1;
+    g.strokeStyle='rgba(61,220,132,'+(0.22*(1-ph))+')';g.lineWidth=3;
+    g.beginPath();g.arc(YOU.x,YOU.y,ph*760,0,7);g.stroke();
   }
-  g.strokeStyle='#3ddc84';g.lineWidth=3;
-  g.beginPath();g.moveTo(C,C);g.lineTo(C+Math.cos(ang)*R,C+Math.sin(ang)*R);g.stroke();
-  blips=blips.filter(function(b){return b.life>0});
-  blips.forEach(function(b){
-    b.life-=0.006;
-    var x=C+Math.cos(b.a)*R*b.r,y=C+Math.sin(b.a)*R*b.r;
-    g.fillStyle='rgba('+b.col+','+Math.max(0,b.life)+')';
-    g.beginPath();g.arc(x,y,12+8*b.life,0,7);g.fill();
-  });
-  g.fillStyle='#3ddc84';g.beginPath();g.arc(C,C,6,0,7);g.fill();
+  g.restore();
+  plan();
+  // moving dots
+  trk.d+=(trk.t-trk.d)*0.12;
+  if(trk.alive>0){
+    var a=Math.min(1,trk.alive*1.5);
+    if(trk.d<95){
+      g.strokeStyle='rgba('+trk.col+','+a+')';g.lineWidth=5;
+      g.beginPath();g.arc(YOU.x,YOU.y,30+8*Math.sin(t/120),0,7);g.stroke();
+    }else{
+      var ys=A.value==='ab'?[AISLE.a,AISLE.b]:[AISLE[A.value]];
+      ys.forEach(function(y){
+        [1,-1].forEach(function(s){
+          var x=Math.max(50,Math.min(1150,YOU.x+s*trk.d));
+          g.save();g.shadowColor='rgba('+trk.col+',1)';g.shadowBlur=24;
+          g.fillStyle='rgba('+trk.col+','+a+')';
+          g.beginPath();g.arc(x,y,15,0,7);g.fill();g.restore();
+        });
+      });
+    }
+  }
 }
 requestAnimationFrame(draw);
 setFreq();
