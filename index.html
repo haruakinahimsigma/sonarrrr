@@ -13,8 +13,11 @@ h1{margin:2px 0 0;font-size:1.25rem;font-weight:600}
 canvas{width:min(96vw,1000px);aspect-ratio:3/2;border-radius:14px;background:#020a07;border:1px solid var(--line)}
 .panel{width:min(96vw,1000px);display:grid;gap:10px;grid-template-columns:1fr 1fr}
 .wide{grid-column:1/-1}
-.status{display:flex;justify-content:space-between;font-size:1rem;color:var(--dim)}
+.status{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:1rem;color:var(--dim)}
 .status b{color:var(--ink);font-weight:600}
+.meter{position:relative;height:16px;border-radius:8px;background:#0b2a1c;border:1px solid #1f5a3f}
+.meter i{position:absolute;left:0;top:0;bottom:0;width:0;background:#3ddc84;border-radius:7px}
+.meter u{position:absolute;top:-4px;bottom:-4px;width:4px;background:#ffb347;left:30%;border-radius:2px}
 label{display:grid;gap:4px;font-size:.9rem;color:var(--dim)}
 input[type=range],select{width:100%;accent-color:#3ddc84}
 select{font:inherit;padding:8px;border-radius:8px;background:#0b2a1c;color:var(--ink);border:1px solid #1f5a3f}
@@ -29,22 +32,26 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 <canvas id="c" width="1200" height="800"></canvas>
 <div class="panel">
   <div class="status wide"><span>Status: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
-  <button id="go" class="wide">Start radar</button>
+  <div class="wide"><label>Motion strength (the orange line is what it needs to reach)</label><div class="meter"><i id="bar"></i><u id="thr"></u></div></div>
+  <button id="go">Start radar</button>
+  <button id="cal">Recalibrate</button>
   <label>Frequency (if it says no signal, lower this)<input id="f" type="range" min="16000" max="23500" step="50" value="20000"></label>
   <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.5"></label>
-  <label>Sensitivity (lower = more sensitive)<input id="s" type="range" min="2" max="20" step="0.5" value="6"></label>
+  <label>Margin above room noise (lower = more sensitive)<input id="s" type="range" min="0" max="12" step="0.5" value="3"></label>
   <label>Which aisle do you face?<select id="aisle"><option value="b">Below me</option><option value="a">Above me</option><option value="ab">Both</option></select></label>
-  <p class="note wide">Sit still for a few seconds after starting so it learns the quiet room. Dots appear in the aisle when someone moves nearby: amber is coming toward you, green is walking away. Closer dots mean stronger motion. One speaker can’t tell left from right, so each dot shows on both sides of you. Voices, typing and other room noise are filtered out, and sudden broadband noise is ignored. Use the iPad speaker, not headphones, and turn off silent mode.</p>
+  <p class="note wide">Put the iPad on a steady surface. After tapping Start, stay completely still and don’t touch the desk for about 6 seconds while it calibrates. Then move: the green bar should jump past the orange line. If the bar passes the line when nothing is moving, raise the margin. If it never reaches the line when you walk by, lower the margin or raise the volume. Tap Recalibrate whenever you move the iPad or change the frequency. Dots show on both sides of you because one speaker can’t tell left from right. Amber means coming toward you and green means walking away.</p>
   <p class="note wide" id="err"></p>
 </div>
 <script>
 (function(){
 var cv=document.getElementById('c'),g=cv.getContext('2d'),W=1200,H=800;
-var go=document.getElementById('go'),F=document.getElementById('f'),V=document.getElementById('v'),S=document.getElementById('s'),A=document.getElementById('aisle');
-var mEl=document.getElementById('m'),hzEl=document.getElementById('hz'),errEl=document.getElementById('err');
-var ctx,osc,gain,hp,an,buf,running=false,base=null,refBase=null,over=0,dir=0,level=-120;
+var go=document.getElementById('go'),calBtn=document.getElementById('cal'),F=document.getElementById('f'),V=document.getElementById('v'),S=document.getElementById('s'),A=document.getElementById('aisle');
+var mEl=document.getElementById('m'),hzEl=document.getElementById('hz'),errEl=document.getElementById('err'),bar=document.getElementById('bar'),thrEl=document.getElementById('thr');
+var ctx,osc,gain,hp,an,buf,running=false,level=-120;
+var phase='idle',phaseStart=0,calVals=[],refVals=[],base=0,refBase=null,calPeak=2,sm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,score=0,thr=5;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
 var trk={d:300,t:300,alive:0,col:'184,245,208'};
+var SCALE=30;
 
 function setFreq(){
   var max=ctx?Math.floor(ctx.sampleRate/2*0.96):23500;
@@ -56,8 +63,13 @@ function setFreq(){
 function showHz(){
   hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz'+(running?', level '+Math.round(level)+' dB':'');
 }
-F.oninput=function(){setFreq();base=null;refBase=null;over=0};
+function startCal(){
+  phase='cal';phaseStart=performance.now();calVals=[];refVals=[];
+  sm=0;pk=0;active=false;over=0;score=0;trk.alive=0;
+}
+F.oninput=function(){setFreq();if(running){phase='warm';phaseStart=performance.now()}};
 V.oninput=function(){if(gain)gain.gain.value=+V.value};
+calBtn.onclick=function(){if(running)startCal()};
 
 go.onclick=async function(){
   if(running){stop();return}
@@ -69,7 +81,7 @@ go.onclick=async function(){
     var stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     var src=ctx.createMediaStreamSource(stream);
     hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
-    an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0.4;
+    an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0.2;
     an.minDecibels=-130;an.maxDecibels=0;
     src.connect(hp);hp.connect(an);
     buf=new Float32Array(an.frequencyBinCount);
@@ -78,15 +90,17 @@ go.onclick=async function(){
     gain=ctx.createGain();gain.gain.value=0;
     osc.connect(gain).connect(ctx.destination);
     osc.start();
-    gain.gain.setTargetAtTime(+V.value,ctx.currentTime,0.6);
-    window._stream=stream;running=true;base=null;refBase=null;over=0;
+    gain.gain.setTargetAtTime(+V.value,ctx.currentTime,0.3);
+    window._stream=stream;running=true;refBase=null;
+    phase='warm';phaseStart=performance.now();
     go.textContent='Stop radar';setFreq();
   }catch(e){
     errEl.textContent='Could not start: '+(e&&e.message?e.message:e)+'. Allow microphone access, or open this page directly in Safari if it is embedded.';
   }
 };
 function stop(){
-  running=false;go.textContent='Start radar';mEl.textContent='idle';trk.alive=0;
+  running=false;phase='idle';go.textContent='Start radar';mEl.textContent='idle';trk.alive=0;
+  bar.style.width='0';
   try{osc.stop();window._stream.getTracks().forEach(function(t){t.stop()});ctx.close()}catch(e){}
   showHz();
 }
@@ -95,34 +109,34 @@ function analyse(){
   an.getFloatFrequencyData(buf);
   var bh=ctx.sampleRate/an.fftSize,cb=Math.round(+F.value/bh),i,carrier=-200;
   for(i=cb-3;i<=cb+3;i++)if(buf[i]>carrier)carrier=buf[i];
-  var near=Math.ceil(25/bh),far=Math.ceil(300/bh),up=0,down=0;
+  var near=Math.ceil(30/bh),far=Math.ceil(350/bh),up=0,down=0;
   for(i=near;i<=far;i++){
     if(cb+i<buf.length)up+=Math.pow(10,buf[cb+i]/10);
     down+=Math.pow(10,buf[cb-i]/10);
   }
   var cp=Math.pow(10,carrier/10)+1e-20;
   var total=10*Math.log10((up+down)/cp+1e-20);
-  // noise guard: energy in a band well away from the tone
   var r0=Math.ceil(3000/bh),r1=Math.ceil(4000/bh),rp=0;
   for(i=r0;i<=r1;i++)rp+=Math.pow(10,buf[cb-i]/10);
   var refRel=10*Math.log10(rp/(r1-r0+1)/cp+1e-20);
-  if(base===null){base=total;refBase=refRel}
-  var noisy=(refRel-refBase)>8;
-  if(!noisy)refBase+=(refRel-refBase)*0.02;
-  var diff=total-base,thr=+S.value;
-  if(diff<thr&&!noisy)base+=(total-base)*0.02;
-  dir=10*Math.log10((up+1e-20)/(down+1e-20));
-  if(diff>thr&&!noisy)over++;else over=0;
-  return {diff:diff,thr:thr,carrier:carrier,noisy:noisy,detect:over>=4};
+  var noisy=refBase!==null&&(refRel-refBase)>15;
+  return {total:total,carrier:carrier,refRel:refRel,noisy:noisy,dir:10*Math.log10((up+1e-20)/(down+1e-20))};
+}
+function finishCal(){
+  var n=calVals.length;if(n<10){startCal();return}
+  var mean=0,i;for(i=0;i<n;i++)mean+=calVals[i];mean/=n;
+  var dev=calVals.map(function(v){return v-mean}).sort(function(a,b){return a-b});
+  calPeak=Math.max(1.5,dev[Math.floor(n*0.95)]);
+  base=mean;
+  var rm=0;for(i=0;i<refVals.length;i++)rm+=refVals[i];refBase=rm/refVals.length;
+  phase='run';
 }
 
 function ln(x1,y1,x2,y2){g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke()}
 function plan(){
   g.lineCap='round';g.lineJoin='round';
-  // aisles
   g.strokeStyle='#123d2a';g.lineWidth=2;g.setLineDash([10,12]);
   ln(170,AISLE.a,1000,AISLE.a);ln(170,AISLE.b,1000,AISLE.b);g.setLineDash([]);
-  // room walls with door gaps
   g.strokeStyle='#3a8a62';g.lineWidth=6;
   ln(20,40,1180,40);ln(20,780,1180,780);
   ln(20,40,20,150);ln(20,310,20,780);
@@ -132,13 +146,10 @@ function plan(){
   g.beginPath();g.arc(1180,130,110,Math.PI/2,Math.PI);g.stroke();
   g.fillStyle='#4f8f6c';g.font='22px "Trebuchet MS",sans-serif';
   g.fillText('door',34,298);g.fillText('door',1100,262);
-  // shelves
   g.strokeStyle='#2c6b4c';g.lineWidth=3;g.fillStyle='#0a2118';
   [[366,476],[476,600],[600,700]].forEach(function(r){g.fillRect(40,r[0]+4,90,r[1]-r[0]-8);g.strokeRect(40,r[0]+4,90,r[1]-r[0]-8)});
   [[342,452],[452,541],[541,681]].forEach(function(r){g.fillRect(1060,r[0]+4,100,r[1]-r[0]-8);g.strokeRect(1060,r[0]+4,100,r[1]-r[0]-8)});
-  // your carrel
   g.fillStyle='rgba(61,220,132,0.10)';g.fillRect(493,416,131,68);
-  // desks and dividers
   function row(x0,x1,y,divs,up,dn){
     g.fillStyle='#0e2c20';g.fillRect(x0,y-7,x1-x0,14);
     g.strokeStyle='#3a8a62';g.lineWidth=3;g.strokeRect(x0,y-7,x1-x0,14);
@@ -150,60 +161,31 @@ function plan(){
   row(238,997,416,[374,493,624,727,822,923],68,68);
   var bot=[];for(i=0;i<5;i++)bot.push(340+i*125);
   row(300,880,671,bot,83,67);
-  // you
   g.fillStyle='#3ddc84';g.beginPath();g.arc(YOU.x,YOU.y,9,0,7);g.fill();
   g.fillStyle='#b8f5d0';g.font='22px "Trebuchet MS",sans-serif';g.fillText('you',YOU.x+14,YOU.y+22);
 }
 
-function draw(t){
-  requestAnimationFrame(draw);
-  var r=null;
-  if(running&&an){
-    r=analyse();
-    level=r.carrier;
-    showHz();
-    if(r.carrier<-95)mEl.textContent='no signal ('+Math.round(r.carrier)+' dB): lower the frequency or raise volume';
-    else if(r.noisy)mEl.textContent='ignoring noise';
-    else if(r.detect){
-      mEl.textContent=(dir>2?'approaching':dir<-2?'leaving':'moving');
-      var m=Math.max(0,Math.min(1,(r.diff-r.thr)/20));
-      trk.t=90+(1-m)*680;trk.alive=1;
-      trk.col=dir>2?'255,179,71':dir<-2?'61,220,132':'184,245,208';
-    }else{mEl.textContent='still';trk.alive-=0.016}
+function step(now){
+  var r=analyse();level=r.carrier;showHz();
+  if(r.carrier<-95){mEl.textContent='no signal ('+Math.round(r.carrier)+' dB): lower the frequency or raise volume';trk.alive-=0.02;return}
+  if(phase==='warm'){
+    mEl.textContent='starting tone...';
+    if(now-phaseStart>2500)startCal();
+    return;
   }
-  g.clearRect(0,0,W,H);
-  // sonar pings from you
-  g.save();g.beginPath();g.rect(20,40,1160,740);g.clip();
-  for(var k=0;k<3;k++){
-    var ph=((t/2400)+k/3)%1;
-    g.strokeStyle='rgba(61,220,132,'+(0.22*(1-ph))+')';g.lineWidth=3;
-    g.beginPath();g.arc(YOU.x,YOU.y,ph*760,0,7);g.stroke();
+  if(phase==='cal'){
+    calVals.push(r.total);refVals.push(r.refRel);
+    mEl.textContent='calibrating: stay still ('+Math.max(0,Math.ceil((3500-(now-phaseStart))/1000))+')';
+    if(now-phaseStart>3500)finishCal();
+    return;
   }
-  g.restore();
-  plan();
-  // moving dots
-  trk.d+=(trk.t-trk.d)*0.12;
-  if(trk.alive>0){
-    var a=Math.min(1,trk.alive*1.5);
-    if(trk.d<95){
-      g.strokeStyle='rgba('+trk.col+','+a+')';g.lineWidth=5;
-      g.beginPath();g.arc(YOU.x,YOU.y,30+8*Math.sin(t/120),0,7);g.stroke();
-    }else{
-      var ys=A.value==='ab'?[AISLE.a,AISLE.b]:[AISLE[A.value]];
-      ys.forEach(function(y){
-        [1,-1].forEach(function(s){
-          var x=Math.max(50,Math.min(1150,YOU.x+s*trk.d));
-          g.save();g.shadowColor='rgba('+trk.col+',1)';g.shadowBlur=24;
-          g.fillStyle='rgba('+trk.col+','+a+')';
-          g.beginPath();g.arc(x,y,15,0,7);g.fill();g.restore();
-        });
-      });
-    }
+  thr=calPeak+(+S.value);
+  var raw=r.total-base;
+  sm+=(raw-sm)*0.3;score=sm;
+  if(!r.noisy){
+    if(score>thr){over++;lastAbove=now;if(over>=3)active=true}
+    else{over=0;if(active&&now-lastAbove>600&&score<thr-1.5)active=false}
+    if(!active&&score<thr)base+=(r.total-base)*0.004;
   }
-}
-requestAnimationFrame(draw);
-setFreq();
-})();
-</script>
-</body>
-</html>
+  pk=Math.max(score,pk-0.2);
+  dirSm+=(r.dir-dirSm)*0.2;
