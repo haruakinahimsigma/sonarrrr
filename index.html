@@ -24,7 +24,7 @@ select{font:inherit;padding:8px;border-radius:8px;background:#0b2a1c;color:var(-
 button{font:inherit;font-size:1.05rem;padding:14px;border-radius:10px;border:1px solid #3ddc84;background:#0b2a1c;color:var(--ink);cursor:pointer}
 button:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
 p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
-#sc{color:var(--ink)}
+#sc,#dg{color:var(--ink)}
 @media(max-width:640px){.panel{grid-template-columns:1fr}}
 </style>
 </head>
@@ -34,14 +34,15 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 <div class="panel">
   <div class="status wide"><span>Status: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
   <div class="wide"><label>Motion strength (the orange line is what it needs to reach)</label><div class="meter"><i id="bar"></i><u id="thr"></u></div></div>
+  <p class="note wide" id="dg">live readout appears after calibration</p>
   <button id="go" class="wide">Start radar</button>
   <button id="cal">Recalibrate</button>
   <button id="scan">Re-scan frequencies</button>
   <label>Frequency (auto-picked by the scan)<input id="f" type="range" min="16000" max="23500" step="50" value="20000"></label>
   <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.6"></label>
-  <label>Margin (lower = more sensitive)<input id="s" type="range" min="0" max="12" step="0.5" value="4"></label>
+  <label>Margin (lower = more sensitive)<input id="s" type="range" min="0" max="12" step="0.5" value="2"></label>
   <label>Which aisle do you face?<select id="aisle"><option value="b">Below me</option><option value="a">Above me</option><option value="ab">Both</option></select></label>
-  <p class="note wide">On Start it plays a quick series of tones (some faintly audible) to find the best frequency for your iPad, then calibrates. Stay still and leave the iPad alone until the status says “still”. Don’t open Control Center or switch tabs. Dots only appear for clear motion and show on both sides of you, because one speaker can’t tell left from right. Amber means coming toward you and green means walking away.</p>
+  <p class="note wide">On Start it plays a quick series of tones (some faintly audible) to find the best frequency for your iPad, then calibrates. Stay still and leave the iPad alone until the status says “still”. Then wave a hand quickly about 10-20 cm in front of the speaker. Don’t open Control Center or switch tabs. Dots only appear for clear motion and show on both sides of you, because one speaker can’t tell left from right. Amber means coming toward you and green means walking away.</p>
   <p class="note wide" id="sc"></p>
   <p class="note wide" id="err"></p>
 </div>
@@ -50,8 +51,8 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 var $=function(i){return document.getElementById(i)};
 var cv=$('c'),g=cv.getContext('2d'),W=1200,H=800;
 var go=$('go'),calB=$('cal'),scanB=$('scan'),F=$('f'),V=$('v'),S=$('s'),A=$('aisle');
-var mEl=$('m'),hzEl=$('hz'),errEl=$('err'),bar=$('bar'),thrEl=$('thr'),scEl=$('sc');
-var ctx,osc,gain,hp,an,buf,bh,running=false,level=-120,phase='idle',t0=0;
+var mEl=$('m'),hzEl=$('hz'),errEl=$('err'),bar=$('bar'),scEl=$('sc'),dg=$('dg');
+var ctx,osc,gain,hp,an,buf,bh,running=false,level=-120,phase='idle',t0=0,noSig=0,drift=0,frame=0;
 var cal={v:[],c:[],r:[],b:[]},base=0,calPeak=2,calBw=30,calCarrier=-60,cs=-60,refBase=null;
 var sm=0,bwSm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,strength=0,thr1=6,thrBw=50;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
@@ -66,16 +67,16 @@ function setFreq(){
   showHz();
 }
 function showHz(){hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz'+(running?', level '+Math.round(level)+' dB':'')}
-function reset(){sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0}
+function reset(){sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0;drift=0}
 function warm(now){phase='warm';t0=now;reset()}
 function startCal(){phase='cal';t0=performance.now();cal={v:[],c:[],r:[],b:[]};reset()}
-F.oninput=function(){setFreq();if(running&&phase!=='scan')warm(performance.now())};
+F.oninput=function(){setFreq();noSig=0;if(running&&phase!=='scan')warm(performance.now())};
 V.oninput=function(){if(gain)gain.gain.value=+V.value};
 calB.onclick=function(){if(running&&phase!=='scan')warm(performance.now())};
 scanB.onclick=function(){if(running&&phase!=='scan')scan()};
 
 async function scan(){
-  phase='scan';reset();scEl.textContent='';
+  phase='scan';reset();scEl.textContent='';noSig=0;
   var max=Math.floor(ctx.sampleRate/2*0.96),out=[],f,k,i;
   hp.frequency.value=12000;
   gain.gain.setTargetAtTime(+V.value,ctx.currentTime,0.05);
@@ -112,7 +113,7 @@ go.onclick=async function(){
     var stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
     var src=ctx.createMediaStreamSource(stream);
     hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
-    an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0.2;an.minDecibels=-130;an.maxDecibels=0;
+    an=ctx.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=0.2;an.minDecibels=-130;an.maxDecibels=0;
     src.connect(hp);hp.connect(an);
     buf=new Float32Array(an.frequencyBinCount);bh=ctx.sampleRate/an.fftSize;
     osc=ctx.createOscillator();osc.type='sine';osc.frequency.value=17000;
@@ -135,23 +136,24 @@ function analyse(){
   an.getFloatFrequencyData(buf);
   var cb=Math.round(+F.value/bh),i,carrier=-200;
   for(i=cb-3;i<=cb+3;i++)if(buf[i]>carrier)carrier=buf[i];
-  var near=Math.ceil(30/bh),far=Math.ceil(350/bh),up=0,down=0;
+  // sidebands from about 15 Hz to 250 Hz either side of the tone
+  var near=Math.ceil(15/bh),far=Math.ceil(250/bh),up=0,down=0;
   for(i=near;i<=far;i++){
     if(cb+i<buf.length)up+=Math.pow(10,buf[cb+i]/10);
     down+=Math.pow(10,buf[cb-i]/10);
   }
-  // bandwidth scan: how far the tone smears to each side
+  // noise floor 1.0-1.5 kHz below the tone, and how far the tone smears to each side
   var n0=Math.ceil(1000/bh),n1=Math.ceil(1500/bh),nz=0;
   for(i=n0;i<=n1;i++)nz+=buf[cb-i];
   nz/=(n1-n0+1);
-  var td=Math.max(nz+10,carrier-65),skip=Math.ceil(35/bh),mk=Math.ceil(500/bh),kr=skip,kl=skip;
+  var td=Math.max(nz+10,carrier-65),mk=Math.ceil(400/bh),kr=near,kl=near;
   while(kr<mk&&cb+kr<buf.length&&buf[cb+kr]>=td)kr++;
   while(kl<mk&&buf[cb-kl]>=td)kl++;
   // noise guard: energy well away from the tone
   var r0=Math.ceil(3000/bh),r1=Math.ceil(4000/bh),rp=0;
   for(i=r0;i<=r1;i++)rp+=Math.pow(10,buf[cb-i]/10);
   var refAbs=10*Math.log10(rp/(r1-r0+1)+1e-20);
-  return {total:10*Math.log10(up+down+1e-20),carrier:carrier,bwR:(kr-skip)*bh,bwL:(kl-skip)*bh,refAbs:refAbs,
+  return {total:10*Math.log10(up+down+1e-20),carrier:carrier,snr:carrier-nz,bwR:(kr-near)*bh,bwL:(kl-near)*bh,refAbs:refAbs,
     noisy:refBase!==null&&(refAbs-refBase)>12,dir:10*Math.log10((up+1e-20)/(down+1e-20))};
 }
 function finishCal(){
@@ -162,17 +164,25 @@ function finishCal(){
   var s=0,dev=[];
   for(i=0;i<n;i++){s+=(cal.v[i]-mean-s)*0.3;dev.push(s)}
   dev.sort(function(a,b){return a-b});
-  calPeak=Math.max(1.5,dev[Math.floor(n*0.95)]);
+  calPeak=Math.max(1.0,dev[Math.floor(n*0.95)]);
   var bs=cal.b.slice().sort(function(a,b){return a-b});
   calBw=bs[Math.floor(n*0.95)];
-  base=mean;calCarrier=cm;cs=cm;refBase=rm;sm=0;bwSm=0;
+  base=mean;calCarrier=cm;cs=cm;refBase=rm;sm=0;bwSm=0;drift=0;
   phase='run';
 }
 
 function step(now){
   if(phase==='scan')return;
   var r=analyse();level=r.carrier;showHz();
-  if(r.carrier<-95){mEl.textContent='no signal ('+Math.round(r.carrier)+' dB): lower the frequency or raise volume';warm(now);return}
+  if(r.snr<8){
+    if(!noSig)noSig=now;
+    if(now-noSig>3000&&+F.value>17000){F.value=Math.max(17000,+F.value-1000);setFreq();noSig=now}
+    mEl.textContent=+F.value<=17000
+      ?'no signal ('+Math.round(r.snr)+' dB above noise): this iPad isn’t playing a usable tone, so raise volume or try another device'
+      :'no signal ('+Math.round(r.snr)+' dB above noise): trying a lower tone...';
+    warm(now);return;
+  }
+  noSig=0;
   if(phase==='warm'){mEl.textContent='letting the tone settle...';if(now-t0>2500)startCal();return}
   var bwNow=r.bwR+r.bwL;
   if(phase==='cal'){
@@ -181,15 +191,20 @@ function step(now){
     if(now-t0>3500)finishCal();
     return;
   }
+  // only recalibrate if the tone level stays far off for 2 seconds
   cs+=(r.carrier-cs)*0.05;
-  if(Math.abs(cs-calCarrier)>4){mEl.textContent='tone level changed: recalibrating';warm(now);return}
+  if(Math.abs(cs-calCarrier)>8){
+    if(!drift)drift=now;
+    if(now-drift>2000){mEl.textContent='tone level changed: recalibrating';warm(now);return}
+  }else drift=0;
   var mg=+S.value;
-  thr1=calPeak+mg;thrBw=Math.max(30,calBw+20)+mg*5;
+  thr1=calPeak+mg;thrBw=Math.max(20,calBw+12)+mg*3;
   sm+=((r.total-base)-sm)*0.3;
   bwSm+=(bwNow-bwSm)*0.3;
   strength=Math.max(Math.max(0,sm)/thr1,bwSm/thrBw);
+  if(++frame%8===0)dg.textContent='extra energy '+(sm>=0?'+':'')+sm.toFixed(1)+' dB (needs '+thr1.toFixed(1)+')   |   smear '+Math.round(bwSm)+' Hz (needs '+Math.round(thrBw)+')';
   if(!r.noisy){
-    if(strength>1){over++;lastAbove=now;if(over>=5)active=true}
+    if(strength>1){over++;lastAbove=now;if(over>=4)active=true}
     else{over=0;if(active&&now-lastAbove>700)active=false}
     if(!active&&strength<1){base+=(r.total-base)*0.004;refBase+=(r.refAbs-refBase)*0.01}
   }
@@ -197,8 +212,8 @@ function step(now){
   dirSm+=((r.dir+(r.bwR-r.bwL)/20)-dirSm)*0.2;
   if(r.noisy){mEl.textContent='ignoring noise';trk.alive-=0.02}
   else if(active){
-    if(pk>1.4){
-      var m=Math.max(0,Math.min(1,(pk-1.4)/1.6));
+    if(pk>1.3){
+      var m=Math.max(0,Math.min(1,(pk-1.3)/1.6));
       trk.t=90+(1-m)*560;trk.alive=1;
       trk.col=dirSm>2?'255,179,71':dirSm<-2?'61,220,132':'184,245,208';
       mEl.textContent=(dirSm>2?'approaching':dirSm<-2?'leaving':'moving');
