@@ -155,6 +155,8 @@ function stop(){
 
 function analyse(){
   an.getFloatFrequencyData(buf);
+  // Silent FFT bins may be -Infinity; keep all downstream arithmetic finite.
+  for(var j=0;j<buf.length;j++)if(!Number.isFinite(buf[j]))buf[j]=-130;
   var cb=Math.round(+F.value/bh),i,carrier=-200;
   // Identical spectra can be legitimate; monitor the audio clock instead.
   for(i=cb-3;i<=cb+3;i++)if(buf[i]>carrier)carrier=buf[i];
@@ -282,7 +284,7 @@ function draw(t){
   try{
     if(running&&an)step(performance.now());
     if(performance.now()<testUntil){trk.alive=1;trk.t=120+(Math.sin(t/400)+1)*250;trk.col='255,179,71'}
-    bar.style.width=Math.max(0,Math.min(100,strength/2.5*100))+'%';
+    bar.style.width=(Number.isFinite(strength)?Math.max(0,Math.min(100,strength/2.5*100)):0)+'%';
     g.clearRect(0,0,W,H);
     g.save();g.beginPath();g.rect(20,40,1160,740);g.clip();
     for(var k=0;k<3;k++){
