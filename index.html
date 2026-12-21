@@ -104,14 +104,17 @@ async function scan(){
       var c=-200,s=0;
       for(i=cb-3;i<=cb+3;i++)if(buf[i]>c)c=buf[i];
       for(i=lo;i<=hi;i++)s+=buf[i];
-      cT+=c;nT+=s/(hi-lo+1);await wait(25);
+      cT+=Math.max(-130,Number.isFinite(c)?c:-130);nT+=Math.max(-130,Number.isFinite(s)?s/(hi-lo+1):-130);await wait(25);
     }
     out.push({f:f,snr:(cT-nT)/8});
   }
   if(!running)return;
-  var top=Math.max.apply(null,out.map(function(o){return o.snr}));
-  var cands=out.filter(function(o){return o.snr>=top-12&&o.snr>=15});
-  var pick=cands.length?cands[cands.length-1]:out.filter(function(o){return o.snr===top})[0];
+  // Some browsers return -Infinity for silent FFT bins. Ignore invalid SNRs.
+  var valid=out.filter(function(o){return Number.isFinite(o.snr)});
+  var top=valid.length?Math.max.apply(null,valid.map(function(o){return o.snr})):0;
+  var cands=valid.filter(function(o){return o.snr>=top-12&&o.snr>=15});
+  var pick=cands.length?cands[cands.length-1]:valid.filter(function(o){return o.snr===top})[0];
+  if(!pick)pick={f:Math.min(18500,max),snr:0};
   F.value=pick.f;setFreq();
   scEl.textContent='Scan (kHz:dB): '+out.map(function(o){return (o.f/1000)+':'+Math.round(o.snr)}).join('  ')+(top<25?'  |  Weak everywhere, so this iPad may not work well for sonar.':'  |  Picked '+(pick.f/1000).toFixed(1)+' kHz.');
   warm(performance.now());
