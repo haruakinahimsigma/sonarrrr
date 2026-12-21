@@ -30,7 +30,7 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 </style>
 </head>
 <body>
-<h1>Submarine sonar | motion scope</h1>
+<h1>Submarine sonar | motion scope · V2.1</h1>
 <canvas id="c" width="1200" height="800"></canvas>
 <div class="panel">
   <div class="status wide"><span>Status: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
@@ -289,7 +289,7 @@ function scopeBackground(t){
   }
   g.textAlign='center';g.fillText('RELATIVE RANGE',x,y+R+34);
   g.fillStyle='#a6efbd';g.font='bold 22px system-ui';g.fillText('SCOPE / MOTION',155,54);
-  g.font='19px system-ui';g.fillStyle='#6fa783';g.fillText('LIVE ACOUSTIC',1040,54);
+  g.font='19px system-ui';g.fillStyle='#6fa783';g.fillText('V2.1 / LIVE',1040,54);
   g.textAlign='left';
 }
 function blip(x,y,alpha,r){
