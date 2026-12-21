@@ -30,11 +30,11 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 <div class="panel">
   <div class="status wide"><span>Status: <b id="m">idle</b></span><span>Tone: <b id="hz">–</b></span></div>
   <button id="go" class="wide">Start radar</button>
-  <label>Frequency<input id="f" type="range" min="17000" max="23500" step="50" value="23500"></label>
-  <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.35"></label>
+  <label>Frequency (if it says no signal, lower this)<input id="f" type="range" min="16000" max="23500" step="50" value="20000"></label>
+  <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.5"></label>
   <label>Sensitivity (lower = more sensitive)<input id="s" type="range" min="2" max="20" step="0.5" value="6"></label>
   <label>Which aisle do you face?<select id="aisle"><option value="b">Below me</option><option value="a">Above me</option><option value="ab">Both</option></select></label>
-  <p class="note wide">Sit still for a few seconds after starting so it learns the quiet room. Dots appear in the aisle when someone moves nearby: amber is coming toward you, green is walking away. Closer dots mean stronger motion. One speaker can’t tell left from right, so each dot shows on both sides of you. Voices, typing and other room noise are filtered out, and sudden broadband noise is ignored. Use the iPad speaker, not headphones.</p>
+  <p class="note wide">Sit still for a few seconds after starting so it learns the quiet room. Dots appear in the aisle when someone moves nearby: amber is coming toward you, green is walking away. Closer dots mean stronger motion. One speaker can’t tell left from right, so each dot shows on both sides of you. Voices, typing and other room noise are filtered out, and sudden broadband noise is ignored. Use the iPad speaker, not headphones, and turn off silent mode.</p>
   <p class="note wide" id="err"></p>
 </div>
 <script>
@@ -42,7 +42,7 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 var cv=document.getElementById('c'),g=cv.getContext('2d'),W=1200,H=800;
 var go=document.getElementById('go'),F=document.getElementById('f'),V=document.getElementById('v'),S=document.getElementById('s'),A=document.getElementById('aisle');
 var mEl=document.getElementById('m'),hzEl=document.getElementById('hz'),errEl=document.getElementById('err');
-var ctx,osc,gain,hp,an,buf,running=false,base=null,refBase=null,over=0,dir=0,lastDiff=0;
+var ctx,osc,gain,hp,an,buf,running=false,base=null,refBase=null,over=0,dir=0,level=-120;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
 var trk={d:300,t:300,alive:0,col:'184,245,208'};
 
@@ -51,9 +51,12 @@ function setFreq(){
   F.max=max;if(+F.value>max)F.value=max;
   if(osc)osc.frequency.value=+F.value;
   if(hp)hp.frequency.value=Math.max(12000,+F.value-4500);
-  hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz';
+  showHz();
 }
-F.oninput=function(){setFreq();base=null;refBase=null};
+function showHz(){
+  hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz'+(running?', level '+Math.round(level)+' dB':'');
+}
+F.oninput=function(){setFreq();base=null;refBase=null;over=0};
 V.oninput=function(){if(gain)gain.gain.value=+V.value};
 
 go.onclick=async function(){
@@ -67,12 +70,13 @@ go.onclick=async function(){
     var src=ctx.createMediaStreamSource(stream);
     hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
     an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=0.4;
+    an.minDecibels=-130;an.maxDecibels=0;
     src.connect(hp);hp.connect(an);
     buf=new Float32Array(an.frequencyBinCount);
     osc=ctx.createOscillator();osc.type='sine';
+    osc.frequency.value=+F.value;
     gain=ctx.createGain();gain.gain.value=0;
     osc.connect(gain).connect(ctx.destination);
-    F.value=F.max=Math.floor(ctx.sampleRate/2*0.96);
     osc.start();
     gain.gain.setTargetAtTime(+V.value,ctx.currentTime,0.6);
     window._stream=stream;running=true;base=null;refBase=null;over=0;
@@ -84,6 +88,7 @@ go.onclick=async function(){
 function stop(){
   running=false;go.textContent='Start radar';mEl.textContent='idle';trk.alive=0;
   try{osc.stop();window._stream.getTracks().forEach(function(t){t.stop()});ctx.close()}catch(e){}
+  showHz();
 }
 
 function analyse(){
@@ -155,7 +160,9 @@ function draw(t){
   var r=null;
   if(running&&an){
     r=analyse();
-    if(r.carrier<-95)mEl.textContent='no signal: raise volume';
+    level=r.carrier;
+    showHz();
+    if(r.carrier<-95)mEl.textContent='no signal ('+Math.round(r.carrier)+' dB): lower the frequency or raise volume';
     else if(r.noisy)mEl.textContent='ignoring noise';
     else if(r.detect){
       mEl.textContent=(dir>2?'approaching':dir<-2?'leaving':'moving');
