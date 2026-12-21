@@ -25,6 +25,7 @@ button{font:inherit;font-size:1.05rem;padding:14px;border-radius:10px;border:1px
 button:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
 p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 #sc,#dg{color:var(--ink)}
+#err{color:#ff8a7a}
 @media(max-width:640px){.panel{grid-template-columns:1fr}}
 </style>
 </head>
@@ -38,6 +39,7 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
   <button id="go" class="wide">Start radar</button>
   <button id="cal">Recalibrate</button>
   <button id="scan">Re-scan frequencies</button>
+  <button id="test" class="wide">Test dots (4 seconds)</button>
   <label>Frequency (auto-picked by the scan)<input id="f" type="range" min="16000" max="23500" step="50" value="20000"></label>
   <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.6"></label>
   <label>Margin (lower = more sensitive)<input id="s" type="range" min="0" max="12" step="0.5" value="2"></label>
@@ -50,9 +52,10 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
 (function(){
 var $=function(i){return document.getElementById(i)};
 var cv=$('c'),g=cv.getContext('2d'),W=1200,H=800;
-var go=$('go'),calB=$('cal'),scanB=$('scan'),F=$('f'),V=$('v'),S=$('s'),A=$('aisle');
+var go=$('go'),calB=$('cal'),scanB=$('scan'),testB=$('test'),F=$('f'),V=$('v'),S=$('s'),A=$('aisle');
 var mEl=$('m'),hzEl=$('hz'),errEl=$('err'),bar=$('bar'),scEl=$('sc'),dg=$('dg');
 var ctx,osc,gain,hp,an,buf,bh,running=false,level=-120,phase='idle',t0=0,noSig=0,drift=0,frame=0;
+var G={},frozen=0,lastSig=0,lastRestart=0,restarting=false,testUntil=0;
 var cal={v:[],c:[],r:[],b:[]},base=0,calPeak=2,calBw=30,calCarrier=-60,cs=-60,refBase=null;
 var sm=0,bwSm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,strength=0,thr1=6,thrBw=50;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
@@ -74,6 +77,16 @@ F.oninput=function(){setFreq();noSig=0;if(running&&phase!=='scan')warm(performan
 V.oninput=function(){if(gain)gain.gain.value=+V.value};
 calB.onclick=function(){if(running&&phase!=='scan')warm(performance.now())};
 scanB.onclick=function(){if(running&&phase!=='scan')scan()};
+testB.onclick=function(){testUntil=performance.now()+4000};
+document.addEventListener('visibilitychange',function(){if(running&&ctx&&ctx.state!=='running')ctx.resume()});
+
+async function openMic(){
+  if(G.stream)G.stream.getTracks().forEach(function(t){t.stop()});
+  var stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+  G.stream=stream;
+  G.src=ctx.createMediaStreamSource(stream); // kept in G so Safari can't garbage-collect it
+  G.src.connect(hp);
+}
 
 async function scan(){
   phase='scan';reset();scEl.textContent='';noSig=0;
@@ -110,16 +123,20 @@ go.onclick=async function(){
     var AC=window.AudioContext||window.webkitAudioContext;
     try{ctx=new AC({sampleRate:48000})}catch(e){ctx=new AC()}
     await ctx.resume();
-    var stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
-    var src=ctx.createMediaStreamSource(stream);
+    ctx.onstatechange=function(){if(running&&ctx.state!=='running')ctx.resume()};
     hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
     an=ctx.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=0.2;an.minDecibels=-130;an.maxDecibels=0;
-    src.connect(hp);hp.connect(an);
+    hp.connect(an);
+    // route the analyser silently to the output so Safari keeps the whole chain running
+    G.mute=ctx.createGain();G.mute.gain.value=0;an.connect(G.mute);G.mute.connect(ctx.destination);
+    G.hp=hp;G.an=an;
     buf=new Float32Array(an.frequencyBinCount);bh=ctx.sampleRate/an.fftSize;
+    await openMic();
     osc=ctx.createOscillator();osc.type='sine';osc.frequency.value=17000;
     gain=ctx.createGain();gain.gain.value=0;
     osc.connect(gain).connect(ctx.destination);osc.start();
-    window._stream=stream;running=true;refBase=null;
+    G.osc=osc;G.gain=gain;
+    running=true;refBase=null;frozen=0;lastRestart=performance.now();
     go.textContent='Stop radar';setFreq();
     await scan();
   }catch(e){
@@ -128,28 +145,27 @@ go.onclick=async function(){
 };
 function stop(){
   running=false;phase='idle';go.textContent='Start radar';mEl.textContent='idle';trk.alive=0;bar.style.width='0';
-  try{osc.stop();window._stream.getTracks().forEach(function(t){t.stop()});ctx.close()}catch(e){}
-  showHz();
+  try{osc.stop();G.stream.getTracks().forEach(function(t){t.stop()});ctx.close()}catch(e){}
+  G={};showHz();
 }
 
 function analyse(){
   an.getFloatFrequencyData(buf);
   var cb=Math.round(+F.value/bh),i,carrier=-200;
+  var sig=buf[cb]+buf[cb+9]+buf[cb-9]+buf[cb+40]+buf[cb-40];
+  if(sig===lastSig)frozen++;else{frozen=0;lastSig=sig}
   for(i=cb-3;i<=cb+3;i++)if(buf[i]>carrier)carrier=buf[i];
-  // sidebands from about 15 Hz to 250 Hz either side of the tone
   var near=Math.ceil(15/bh),far=Math.ceil(250/bh),up=0,down=0;
   for(i=near;i<=far;i++){
     if(cb+i<buf.length)up+=Math.pow(10,buf[cb+i]/10);
     down+=Math.pow(10,buf[cb-i]/10);
   }
-  // noise floor 1.0-1.5 kHz below the tone, and how far the tone smears to each side
   var n0=Math.ceil(1000/bh),n1=Math.ceil(1500/bh),nz=0;
   for(i=n0;i<=n1;i++)nz+=buf[cb-i];
   nz/=(n1-n0+1);
   var td=Math.max(nz+10,carrier-65),mk=Math.ceil(400/bh),kr=near,kl=near;
   while(kr<mk&&cb+kr<buf.length&&buf[cb+kr]>=td)kr++;
   while(kl<mk&&buf[cb-kl]>=td)kl++;
-  // noise guard: energy well away from the tone
   var r0=Math.ceil(3000/bh),r1=Math.ceil(4000/bh),rp=0;
   for(i=r0;i<=r1;i++)rp+=Math.pow(10,buf[cb-i]/10);
   var refAbs=10*Math.log10(rp/(r1-r0+1)+1e-20);
@@ -172,8 +188,15 @@ function finishCal(){
 }
 
 function step(now){
-  if(phase==='scan')return;
+  if(phase==='scan'||restarting)return;
   var r=analyse();level=r.carrier;showHz();
+  // watchdog: if the readings stop changing, the mic input has stalled, so reconnect it
+  if(frozen>40&&now-lastRestart>3000){
+    lastRestart=now;restarting=true;mEl.textContent='mic froze: reconnecting...';
+    if(ctx.state!=='running')ctx.resume();
+    openMic().then(function(){restarting=false;frozen=0;warm(performance.now())}).catch(function(e){restarting=false;errEl.textContent='Mic reconnect failed: '+e.message});
+    return;
+  }
   if(r.snr<8){
     if(!noSig)noSig=now;
     if(now-noSig>3000&&+F.value>17000){F.value=Math.max(17000,+F.value-1000);setFreq();noSig=now}
@@ -191,7 +214,6 @@ function step(now){
     if(now-t0>3500)finishCal();
     return;
   }
-  // only recalibrate if the tone level stays far off for 2 seconds
   cs+=(r.carrier-cs)*0.05;
   if(Math.abs(cs-calCarrier)>8){
     if(!drift)drift=now;
@@ -256,35 +278,38 @@ function plan(){
 
 function draw(t){
   requestAnimationFrame(draw);
-  if(running&&an)step(performance.now());
-  bar.style.width=Math.max(0,Math.min(100,strength/2.5*100))+'%';
-  g.clearRect(0,0,W,H);
-  g.save();g.beginPath();g.rect(20,40,1160,740);g.clip();
-  for(var k=0;k<3;k++){
-    var ph=((t/2400)+k/3)%1;
-    g.strokeStyle='rgba(61,220,132,'+(0.22*(1-ph))+')';g.lineWidth=3;
-    g.beginPath();g.arc(YOU.x,YOU.y,ph*760,0,7);g.stroke();
-  }
-  g.restore();
-  plan();
-  trk.d+=(trk.t-trk.d)*0.08;
-  if(trk.alive>0){
-    var a=Math.min(1,trk.alive*1.5);
-    if(trk.d<95){
-      g.strokeStyle='rgba('+trk.col+','+a+')';g.lineWidth=5;
-      g.beginPath();g.arc(YOU.x,YOU.y,30+8*Math.sin(t/120),0,7);g.stroke();
-    }else{
-      var ys=A.value==='ab'?[AISLE.a,AISLE.b]:[AISLE[A.value]];
-      ys.forEach(function(y){
-        [1,-1].forEach(function(s){
-          var x=Math.max(50,Math.min(1150,YOU.x+s*trk.d));
-          g.save();g.shadowColor='rgba('+trk.col+',1)';g.shadowBlur=24;
-          g.fillStyle='rgba('+trk.col+','+a+')';
-          g.beginPath();g.arc(x,y,15,0,7);g.fill();g.restore();
-        });
-      });
+  try{
+    if(running&&an)step(performance.now());
+    if(performance.now()<testUntil){trk.alive=1;trk.t=120+(Math.sin(t/400)+1)*250;trk.col='255,179,71'}
+    bar.style.width=Math.max(0,Math.min(100,strength/2.5*100))+'%';
+    g.clearRect(0,0,W,H);
+    g.save();g.beginPath();g.rect(20,40,1160,740);g.clip();
+    for(var k=0;k<3;k++){
+      var ph=((t/2400)+k/3)%1;
+      g.strokeStyle='rgba(61,220,132,'+(0.22*(1-ph))+')';g.lineWidth=3;
+      g.beginPath();g.arc(YOU.x,YOU.y,ph*760,0,7);g.stroke();
     }
-  }
+    g.restore();
+    plan();
+    trk.d+=(trk.t-trk.d)*0.08;
+    if(trk.alive>0){
+      var a=Math.min(1,trk.alive*1.5);
+      if(trk.d<95){
+        g.strokeStyle='rgba('+trk.col+','+a+')';g.lineWidth=5;
+        g.beginPath();g.arc(YOU.x,YOU.y,30+8*Math.sin(t/120),0,7);g.stroke();
+      }else{
+        var ys=A.value==='ab'?[AISLE.a,AISLE.b]:[AISLE[A.value]];
+        ys.forEach(function(y){
+          [1,-1].forEach(function(s){
+            var x=Math.max(50,Math.min(1150,YOU.x+s*trk.d));
+            g.save();g.shadowColor='rgba('+trk.col+',1)';g.shadowBlur=24;
+            g.fillStyle='rgba('+trk.col+','+a+')';
+            g.beginPath();g.arc(x,y,15,0,7);g.fill();g.restore();
+          });
+        });
+      }
+    }
+  }catch(e){errEl.textContent='Error: '+(e&&e.message?e.message:e)}
 }
 requestAnimationFrame(draw);
 setFreq();
