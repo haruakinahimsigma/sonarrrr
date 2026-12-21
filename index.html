@@ -41,7 +41,7 @@ p.note{margin:0;font-size:.85rem;color:var(--dim);line-height:1.45}
   <button id="scan">Re-scan frequencies</button>
   <button id="test" class="wide">Test dots (4 seconds)</button>
   <label>Frequency (auto-picked by the scan)<input id="f" type="range" min="16000" max="23500" step="50" value="20000"></label>
-  <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.6"></label>
+  <label>Volume<input id="v" type="range" min="0.02" max="1" step="0.01" value="0.15"></label>
   <label>Margin (lower = more sensitive)<input id="s" type="range" min="0" max="12" step="0.5" value="2"></label>
   <label>Which aisle do you face?<select id="aisle"><option value="b">Below me</option><option value="a">Above me</option><option value="ab">Both</option></select></label>
   <p class="note wide">On Start it plays a quick series of tones (some faintly audible) to find the best frequency for your iPad, then calibrates. Stay still and leave the iPad alone until the status says “still”. Then wave a hand quickly about 10-20 cm in front of the speaker. Don’t open Control Center or switch tabs. Dots only appear for clear motion and show on both sides of you, because one speaker can’t tell left from right. Amber means coming toward you and green means walking away.</p>
@@ -56,6 +56,7 @@ var go=$('go'),calB=$('cal'),scanB=$('scan'),testB=$('test'),F=$('f'),V=$('v'),S
 var mEl=$('m'),hzEl=$('hz'),errEl=$('err'),bar=$('bar'),scEl=$('sc'),dg=$('dg');
 var ctx,osc,gain,hp,an,buf,bh,running=false,level=-120,phase='idle',t0=0,noSig=0,drift=0,frame=0;
 var G={},frozen=0,lastSig=0,lastRestart=0,restarting=false,testUntil=0;
+var lastAudioTime=-1, lastAudioAdvance=0, lastStep=0, lastMotion=0;
 var cal={v:[],c:[],r:[],b:[]},base=0,calPeak=2,calBw=30,calCarrier=-60,cs=-60,refBase=null;
 var sm=0,bwSm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,strength=0,thr1=6,thrBw=50;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
@@ -70,7 +71,7 @@ function setFreq(){
   showHz();
 }
 function showHz(){hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz'+(running?', level '+Math.round(level)+' dB':'')}
-function reset(){sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0;drift=0}
+function reset(){sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0;drift=0;dirSm=0;lastAbove=0}
 function warm(now){phase='warm';t0=now;reset()}
 function startCal(){phase='cal';t0=performance.now();cal={v:[],c:[],r:[],b:[]};reset()}
 F.oninput=function(){setFreq();noSig=0;if(running&&phase!=='scan')warm(performance.now())};
@@ -125,7 +126,7 @@ go.onclick=async function(){
     await ctx.resume();
     ctx.onstatechange=function(){if(running&&ctx.state!=='running')ctx.resume()};
     hp=ctx.createBiquadFilter();hp.type='highpass';hp.Q.value=0.7;
-    an=ctx.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=0.2;an.minDecibels=-130;an.maxDecibels=0;
+    an=ctx.createAnalyser();an.fftSize=16384;an.smoothingTimeConstant=0.1;an.minDecibels=-130;an.maxDecibels=0;
     hp.connect(an);
     // route the analyser silently to the output so Safari keeps the whole chain running
     G.mute=ctx.createGain();G.mute.gain.value=0;an.connect(G.mute);G.mute.connect(ctx.destination);
@@ -136,7 +137,7 @@ go.onclick=async function(){
     gain=ctx.createGain();gain.gain.value=0;
     osc.connect(gain).connect(ctx.destination);osc.start();
     G.osc=osc;G.gain=gain;
-    running=true;refBase=null;frozen=0;lastRestart=performance.now();
+    running=true;refBase=null;frozen=0;lastRestart=performance.now();lastAudioTime=-1;lastAudioAdvance=performance.now();pk=0;dirSm=0;
     go.textContent='Stop radar';setFreq();
     await scan();
   }catch(e){
@@ -152,8 +153,7 @@ function stop(){
 function analyse(){
   an.getFloatFrequencyData(buf);
   var cb=Math.round(+F.value/bh),i,carrier=-200;
-  var sig=buf[cb]+buf[cb+9]+buf[cb-9]+buf[cb+40]+buf[cb-40];
-  if(sig===lastSig)frozen++;else{frozen=0;lastSig=sig}
+  // Identical spectra can be legitimate; monitor the audio clock instead.
   for(i=cb-3;i<=cb+3;i++)if(buf[i]>carrier)carrier=buf[i];
   var near=Math.ceil(15/bh),far=Math.ceil(250/bh),up=0,down=0;
   for(i=near;i<=far;i++){
@@ -190,12 +190,10 @@ function finishCal(){
 function step(now){
   if(phase==='scan'||restarting)return;
   var r=analyse();level=r.carrier;showHz();
-  // watchdog: if the readings stop changing, the mic input has stalled, so reconnect it
-  if(frozen>40&&now-lastRestart>3000){
-    lastRestart=now;restarting=true;mEl.textContent='mic froze: reconnecting...';
-    if(ctx.state!=='running')ctx.resume();
-    openMic().then(function(){restarting=false;frozen=0;warm(performance.now())}).catch(function(e){restarting=false;errEl.textContent='Mic reconnect failed: '+e.message});
-    return;
+  // Do not reconnect merely because a quiet spectrum repeats.
+  if(ctx.currentTime!==lastAudioTime){lastAudioTime=ctx.currentTime;lastAudioAdvance=now}
+  if(ctx.state!=='running'||(lastAudioAdvance&&now-lastAudioAdvance>3000)){
+    mEl.textContent='audio paused; tap Stop then Start';trk.alive=0;return;
   }
   if(r.snr<8){
     if(!noSig)noSig=now;
@@ -215,9 +213,9 @@ function step(now){
     return;
   }
   cs+=(r.carrier-cs)*0.05;
-  if(Math.abs(cs-calCarrier)>8){
+  if(!active && strength<1 && Math.abs(cs-calCarrier)>12){
     if(!drift)drift=now;
-    if(now-drift>2000){mEl.textContent='tone level changed: recalibrating';warm(now);return}
+    if(now-drift>6000){mEl.textContent='tone level changed: recalibrating';warm(now);return}
   }else drift=0;
   var mg=+S.value;
   thr1=calPeak+mg;thrBw=Math.max(20,calBw+12)+mg*3;
@@ -226,16 +224,16 @@ function step(now){
   strength=Math.max(Math.max(0,sm)/thr1,bwSm/thrBw);
   if(++frame%8===0)dg.textContent='extra energy '+(sm>=0?'+':'')+sm.toFixed(1)+' dB (needs '+thr1.toFixed(1)+')   |   smear '+Math.round(bwSm)+' Hz (needs '+Math.round(thrBw)+')';
   if(!r.noisy){
-    if(strength>1){over++;lastAbove=now;if(over>=4)active=true}
+    if(strength>1){over++;lastAbove=now;if(over>=3)active=true}
     else{over=0;if(active&&now-lastAbove>700)active=false}
-    if(!active&&strength<1){base+=(r.total-base)*0.004;refBase+=(r.refAbs-refBase)*0.01}
+    if(!active&&strength<1){base+=(r.total-base)*0.0003;refBase+=(r.refAbs-refBase)*0.002}
   }
   pk=Math.max(strength,pk-0.01);
   dirSm+=((r.dir+(r.bwR-r.bwL)/20)-dirSm)*0.2;
-  if(r.noisy){mEl.textContent='ignoring noise';trk.alive-=0.02}
+  if(r.noisy){mEl.textContent='background noise; waiting';trk.alive=Math.max(0,trk.alive-0.02);over=0;active=false;}
   else if(active){
-    if(pk>1.3){
-      var m=Math.max(0,Math.min(1,(pk-1.3)/1.6));
+    if(strength>1 || pk>1.3){
+      var m=Math.max(0,Math.min(1,(Math.max(strength,pk)-1)/1.9));
       trk.t=90+(1-m)*560;trk.alive=1;
       trk.col=dirSm>2?'255,179,71':dirSm<-2?'61,220,132':'184,245,208';
       mEl.textContent=(dirSm>2?'approaching':dirSm<-2?'leaving':'moving');
