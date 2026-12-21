@@ -58,7 +58,7 @@ var ctx,osc,gain,hp,an,buf,bh,running=false,level=-120,phase='idle',t0=0,noSig=0
 var G={},frozen=0,lastSig=0,lastRestart=0,restarting=false,testUntil=0;
 var lastAudioTime=-1, lastAudioAdvance=0, lastStep=0, lastMotion=0;
 var cal={v:[],c:[],r:[],b:[]},base=0,calPeak=2,calBw=30,calCarrier=-60,cs=-60,refBase=null;
-var sm=0,bwSm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,strength=0,thr1=6,thrBw=50;
+var sm=0,bwSm=0,pk=0,active=false,lastAbove=0,over=0,dirSm=0,strength=0,thr1=6,thrBw=50,noiseSince=0;
 var YOU={x:558,y:452},AISLE={a:273,b:536};
 var trk={d:300,t:300,alive:0,col:'184,245,208'};
 function wait(ms){return new Promise(function(r){setTimeout(r,ms)})}
@@ -71,7 +71,7 @@ function setFreq(){
   showHz();
 }
 function showHz(){hzEl.textContent=(+F.value/1000).toFixed(1)+' kHz'+(running?', level '+Math.round(level)+' dB':'')}
-function reset(){sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0;drift=0;dirSm=0;lastAbove=0}
+function reset(){noiseSince=0;sm=0;bwSm=0;pk=0;active=false;over=0;strength=0;trk.alive=0;drift=0;dirSm=0;lastAbove=0}
 function warm(now){phase='warm';t0=now;reset()}
 function startCal(){phase='cal';t0=performance.now();cal={v:[],c:[],r:[],b:[]};reset()}
 F.oninput=function(){setFreq();noSig=0;if(running&&phase!=='scan')warm(performance.now())};
@@ -227,7 +227,15 @@ function step(now){
   sm+=((r.total-base)-sm)*0.3;
   bwSm+=(bwNow-bwSm)*0.3;
   strength=Math.max(Math.max(0,sm)/thr1,bwSm/thrBw);
-  if(++frame%8===0)dg.textContent='extra energy '+(sm>=0?'+':'')+sm.toFixed(1)+' dB (needs '+thr1.toFixed(1)+')   |   smear '+Math.round(bwSm)+' Hz (needs '+Math.round(thrBw)+')';
+  if(++frame%8===0)dg.textContent='extra energy '+(sm>=0?'+':'')+sm.toFixed(1)+' dB (needs '+thr1.toFixed(1)+')   |   smear '+Math.round(bwSm)+' Hz (needs '+Math.round(thrBw)+') | SNR '+r.snr.toFixed(1)+' dB | '+(r.noisy?'noise gate':'live');
+  // A noise gate must recover after a transient instead of remaining latched forever.
+  if(r.noisy){
+    if(!noiseSince)noiseSince=now;
+    if(now-noiseSince>3000){
+      refBase=r.refAbs;noiseSince=0;warm(now);
+      mEl.textContent='background changed; recalibrating';return;
+    }
+  }else noiseSince=0;
   if(!r.noisy){
     if(strength>1){over++;lastAbove=now;if(over>=3)active=true}
     else{over=0;if(active&&now-lastAbove>700)active=false}
